@@ -11,7 +11,7 @@
 //! client); the controls that are the kernel side's own are answered here; when GSP-RM refuses one, nvdriver's own
 //! answer is used. Frees and file closes are mirrored. All entry points run under the RM API node's lock.
 use crate::ga10x::{self, is_ga10x_ambiguous_staged, Ga10xGpu};
-use crate::ga10x_objects as objs;
+use crate::ga10x_objects::{self as objs, rm_free_confirmed};
 use crate::rmapi_node::Node;
 use nv_rs_core::gpu::cpu_rm_info;
 use nv_rs_core::gpu::ga10x_gsp as fw;
@@ -930,7 +930,7 @@ const EMPTY_MEM_MAPPER: MemMapper = MemMapper {
     notification_pending: false,
     queue: MemMapperQueue::EMPTY,
 };
-const MAX_MEM_MAPPERS: usize = 128;
+const MAX_MEM_MAPPERS: usize = 2048;
 const MAX_MM_PENDING: usize = 4096;
 const MAX_MM_OPS_PER_DRAIN: usize = 64;
 static mut MEM_MAPPERS: [MemMapper; MAX_MEM_MAPPERS] = [EMPTY_MEM_MAPPER; MAX_MEM_MAPPERS];
@@ -976,23 +976,34 @@ fn mm_pending_count() -> &'static mut u32 {
     unsafe { &mut *core::ptr::addr_of_mut!(MM_PENDING_COUNT) }
 }
 
-/// Mapper slots (`nodes` false) or queued operation nodes (`nodes` true) that `uid` holds.
-/// Kernel (modeset) mappers are not counted. The key is the uid, not the file: one user who
-/// opens many files still gets one share.
-fn mm_uid_used(uid: u32, nodes: bool) -> usize {
-    mem_mappers()[..mem_mappers_hi()]
-        .iter()
-        .filter(|m| m.used && m.uid == uid && m.owner != KERNEL_MODESET_OWNER)
-        .map(|m| if nodes { m.queue.q_len as usize } else { 1 })
-        .sum()
+/// Returns `(uid_used, non_kernel_used)` for mapper slots (`nodes` false) or queued operation
+/// nodes (`nodes` true). Kernel (modeset) mappers are excluded from both counts. The key is the
+/// uid, not the file: one user who opens many files still gets one share.
+fn mm_non_kernel_usage(uid: u32, nodes: bool) -> (usize, usize) {
+    let mut uid_used = 0usize;
+    let mut non_kernel_used = 0usize;
+    for m in &mem_mappers()[..mem_mappers_hi()] {
+        if !m.used || m.owner == KERNEL_MODESET_OWNER {
+            continue;
+        }
+        let weight = if nodes { m.queue.q_len as usize } else { 1 };
+        non_kernel_used += weight;
+        if m.uid == uid {
+            uid_used += weight;
+        }
+    }
+    (uid_used, non_kernel_used)
 }
 
 fn mm_push(idx: usize, op: MemMapperNode) -> bool {
-    // One user may not take the whole global pool from the other tenants. The stored uid
-    // is used: the pump can run in another task's context.
+    // One user may not take more than its per-UID share, and all non-kernel users combined must
+    // leave kernel-modeset headroom in the global queue pool. The stored uid is used because the
+    // pump can run in another task's context.
     let (owner, uid) = (mem_mappers()[idx].owner, mem_mappers()[idx].uid);
+    let (uid_used, non_kernel_used) = mm_non_kernel_usage(uid, true);
     if !nv_rs_core::rmapi::memory::mem_mapper_owner_may_take(
-        mm_uid_used(uid, true),
+        uid_used,
+        non_kernel_used,
         MAX_MM_PENDING,
         owner == KERNEL_MODESET_OWNER,
     ) {
@@ -1220,11 +1231,6 @@ fn add(m: Mirror) -> bool {
         set_mirror_hi(idx + 1);
     }
     true
-}
-
-#[inline]
-fn rm_free_confirmed(r: Result<u32, i32>) -> bool {
-    matches!(r, Ok(0 | objs::ST_OBJECT_NOT_FOUND))
 }
 
 /// Records a new GSP-RM object; with the table full it is freed in GSP-RM again and the escape fails.
@@ -5451,14 +5457,7 @@ fn post_alloc_mem_mapper(
     // One user may not take every mapper slot from the other tenants. The alloc runs in
     // the caller's ioctl, so the current uid is the caller's.
     let uid = unsafe { nv_rs_current_uid() };
-    if !nv_rs_core::rmapi::memory::mem_mapper_owner_may_take(
-        mm_uid_used(uid, false),
-        MAX_MEM_MAPPERS,
-        owner == KERNEL_MODESET_OWNER,
-    ) {
-        return Some(ST_NO_MEMORY);
-    }
-    let Some(idx) = mem_mappers().iter().position(|m| !m.used) else {
+    let Some(idx) = reserve_mem_mapper_slot(uid, owner) else {
         return Some(ST_NO_MEMORY);
     };
     mem_mapper_set(
@@ -5954,6 +5953,19 @@ fn write_mem_mapper_status(
     }
 }
 
+fn reserve_mem_mapper_slot(uid: u32, owner: u64) -> Option<usize> {
+    let (uid_used, non_kernel_used) = mm_non_kernel_usage(uid, false);
+    if !nv_rs_core::rmapi::memory::mem_mapper_owner_may_take(
+        uid_used,
+        non_kernel_used,
+        MAX_MEM_MAPPERS,
+        owner == KERNEL_MODESET_OWNER,
+    ) {
+        return None;
+    }
+    mem_mappers().iter().position(|m| !m.used)
+}
+
 /// Pumps all `NV_MEMORY_MAPPER` instances with queued operations. Returns `(signaled_any, any_pending)`.
 #[inline(never)]
 fn pump_all_mem_mappers(
@@ -5962,25 +5974,27 @@ fn pump_all_mem_mappers(
     gpu_filter: Option<u32>,
     remaining: &mut usize,
 ) -> (bool, bool) {
+    let hi = mem_mappers_hi();
+    if hi == 0 {
+        return (false, false);
+    }
     let mut next_slot = match gpu_filter {
         Some(id) => ga10x::get(id).map_or(0, |gpu| gpu.mem_mapper_next_slot),
         None => unsafe { MM_PUMP_CURSOR },
     };
-    let result = pump_mapper_slots(
-        &mut next_slot,
-        MAX_MEM_MAPPERS,
-        remaining,
-        |slot, remaining| {
-            let mm = mem_mappers()[slot];
-            if !mm.used || (mm.queue.q_head == 0 && !mm.notification_pending) {
-                return (false, false);
-            }
-            if gpu_filter.is_some_and(|id| id != mm.gpu) {
-                return (false, true);
-            }
-            pump_mem_mapper(node, engine, slot, remaining)
-        },
-    );
+    if next_slot >= hi {
+        next_slot %= hi;
+    }
+    let result = pump_mapper_slots(&mut next_slot, hi, remaining, |slot, remaining| {
+        let mm = &mem_mappers()[slot];
+        if !mm.used || (mm.queue.q_head == 0 && !mm.notification_pending) {
+            return (false, false);
+        }
+        if gpu_filter.is_some_and(|id| id != mm.gpu) {
+            return (false, true);
+        }
+        pump_mem_mapper(node, engine, slot, remaining)
+    });
     match gpu_filter {
         Some(id) => {
             if let Some(gpu) = ga10x::get(id) {
@@ -6578,18 +6592,7 @@ fn post_alloc(
                     // NV_ERR_INSUFFICIENT_RESOURCES and every CUDA context failed on a TU104.
                     node.gpu_nice
                         .set_tsg_channel_preempt_supported(client, object, false);
-                    let (sched_outcome, _, _) =
-                        apply_tsg_policy_ga10x(g, client, object, &policy, true, false, false);
-                    if sched_outcome == nv_rs_core::gpu_nice::SchedSyncOutcome::Applied {
-                        node.gpu_nice.confirm_tsg_applied(client, object, policy);
-                    } else if sched_outcome
-                        == nv_rs_core::gpu_nice::SchedSyncOutcome::PartialUnknown
-                    {
-                        node.gpu_nice
-                            .mark_tsg_partial_unknown(client, object, policy);
-                    } else {
-                        node.gpu_nice.mark_tsg_needs_sync(client, object);
-                    }
+                    sync_initial_tsg_policy_ga10x(g, node, client, object, policy);
                 } else if !GPU_NICE_FULL_NOTED.swap(true, core::sync::atomic::Ordering::Relaxed) {
                     // gpu_nice is full (more processes than it tracks, or several busy GPUs): the group keeps
                     // GSP-RM's default schedule, as with the stock driver. ponytail: said once per load
@@ -6840,6 +6843,12 @@ fn free_memory_users(
     for &gpu in &gpus[..n] {
         let Some(g) = ga10x::get(gpu) else { continue };
         while let Some((chan, tsg)) = objs::channel_using_memory(g, client, object) {
+            if let Some(result) = objs::release_pending_channel(g, client, chan) {
+                if result != Ok(0) {
+                    return Some(status(result));
+                }
+                continue;
+            }
             let r = g.rm_free(client, tsg, chan);
             trace(
                 b"free channel before its memory (channel, memory, status)\0",
@@ -6978,7 +6987,8 @@ fn free_channel_groups_first(
     let roots = node
         .server
         .high_priority_free_roots(owner, client, object, &bound);
-    for &handle in roots.as_slice() {
+    // the server's own selection, complete without allocating; nothing below frees in the server
+    for &handle in roots {
         // host-side objects are the native walk's alone
         let Some(m) = find(client, handle) else {
             continue;
@@ -7013,8 +7023,16 @@ pub(crate) fn free_channel_groups_of_gpu(node: &mut Node, engine: &mut dyn Engin
     }
 }
 
+/// The DMA adapter takes a Linux page index. USERD and notifier offsets are in bytes.
+fn channel_host_page(offset: u64, page_size: u64) -> Option<(u64, u64)> {
+    if !crate::ga10x_gsp::DmaBuf::valid_dma_alignment(page_size) {
+        return None;
+    }
+    Some((offset >> page_size.trailing_zeros(), offset & (page_size - 1)))
+}
+
 /// `AMPERE_CHANNEL_GPFIFO_A`: USERD = hUserdMemory[0] + userdOffset[0] (+0x20 / +0x40 on 580, +0x24 / +0x48 on 615:
-/// [`objs::channel_layout`]), which must be video memory with the 512-byte USERD inside it; the error notifier =
+/// [`objs::channel_layout`]), in video memory or ZERO_FB system memory; the error notifier =
 /// hObjectError (+0), its first system-memory page. 615's `kchannelConstruct_IMPL` first refuses a nonzero
 /// `subDeviceId` that is not one-hot within `NVA06F_DMA_SUBDEVICE_MASK` (INVALID_ARGUMENT).
 #[inline(never)]
@@ -7054,17 +7072,46 @@ fn channel(
     let userd_raw = rd(p, l.h_userd_memory);
     let userd_h = node.classes.resolve_memory_handle(client, userd_raw);
     wr(p, l.h_userd_memory, userd_h);
-    let userd = node.classes.memory.find(client, userd_h).map(|m| m.backing);
-    let userd_pa = match userd {
-        Some(nv_rs_core::rmapi::memory::Backing::Video {
-            offset,
-            bytes,
-            scatter_id: 0,
-            ..
-        }) if userd_off.checked_add(0x200).is_some_and(|end| end <= bytes) => offset + userd_off,
+    let userd_mem_obj = node.classes.memory.find(client, userd_h);
+    let userd = userd_mem_obj.map(|m| (m.gpu, m.backing, m.size));
+    let (userd_pa, userd_vram) = match userd {
+        Some((
+            _,
+            nv_rs_core::rmapi::memory::Backing::Video {
+                offset,
+                bytes,
+                scatter_id: 0,
+                ..
+            },
+            _,
+        )) if userd_off.checked_add(0x200).is_some_and(|end| end <= bytes) => {
+            (offset + userd_off, true)
+        }
+        Some((mem_gpu, nv_rs_core::rmapi::memory::Backing::System { pages, .. }, mem_size))
+            if g.is_zero_fb()
+                && !node.classes.rusd.is_buffer(mem_gpu, pages)
+                && !node.classes.rusd.is_buffer(g.gpu_id, pages)
+                && userd_off
+                    .checked_add(0x200)
+                    .is_some_and(|end| end <= mem_size)
+                && ((userd_off & 0xfff) + 0x200) <= 0x1000 =>
+        {
+            let Some((index, within)) = channel_host_page(userd_off, g.host_page_size) else {
+                return Ok(ST_INVALID_STATE);
+            };
+            let mut dma_pa = 0u64;
+            if unsafe { nv_rs_rmapi_os_page_dma(g.gpu_id, pages, index, &mut dma_pa) } != 0
+            {
+                return Ok(ST_INVALID_ARGUMENT);
+            }
+            let Some(addr) = dma_pa.checked_add(within) else {
+                return Ok(ST_INVALID_ARGUMENT);
+            };
+            (addr, false)
+        }
         other => {
             // kind: 0 no memory object, 1 video, 2 register, 3 system, 4 virtual, 5 other
-            let (kind, bytes, scatter) = match other {
+            let (kind, bytes, scatter) = match other.map(|(_, b, _)| b) {
                 None => (0, 0, 0),
                 Some(nv_rs_core::rmapi::memory::Backing::Video {
                     bytes, scatter_id, ..
@@ -7129,8 +7176,9 @@ fn channel(
                     nv_rs_core::rmapi::memory::Backing::System { pages, .. }
                         if ctx_off < m.size =>
                     {
-                        let page_idx = ctx_off >> 12;
-                        let page_off = ctx_off & 0xfff;
+                        let Some((page_idx, page_off)) = channel_host_page(ctx_off, g.host_page_size) else {
+                            return Ok(ST_INVALID_STATE);
+                        };
                         let avail = m.size - ctx_off;
                         if unsafe {
                             nv_rs_rmapi_os_page_dma(g.gpu_id, pages, page_idx, &mut err_pa)
@@ -7194,6 +7242,7 @@ fn channel(
         class,
         p,
         userd_pa,
+        userd_vram,
         err_pa,
         err_token,
         err_off,
@@ -8956,6 +9005,23 @@ fn free_client(
         gpu_nice.remove_client_scoped(client, Some(&cleared[..ncleared]));
     }
     status
+}
+
+#[inline(never)]
+fn sync_initial_tsg_policy_ga10x(
+    g: &mut Ga10xGpu,
+    node: &mut Node,
+    client: u32,
+    object: u32,
+    policy: nv_rs_core::gpu_nice::TsgSchedulePolicy,
+) {
+    let sched_outcome = policy.apply_initial_hw_scheduling(|| {
+        let (outcome, _, _) =
+            apply_tsg_policy_ga10x(g, client, object, &policy, true, false, false);
+        outcome
+    });
+    node.gpu_nice
+        .record_initial_tsg_sync(client, object, policy, sched_outcome);
 }
 
 #[inline(never)]
@@ -11345,7 +11411,7 @@ fn poll_semsurf_waiters_and_queue(
 #[inline(never)]
 fn rearm_mem_mapper_thresholds(node: &mut Node) -> bool {
     let mut pending = false;
-    for i in 0..MAX_MEM_MAPPERS {
+    for i in 0..mem_mappers_hi() {
         let mm = mem_mappers()[i];
         if !mm.used || (mm.queue.q_head == 0 && !mm.notification_pending) {
             continue;
@@ -11519,9 +11585,9 @@ unsafe fn gpu_events(
                     break;
                 };
                 let idx = pe.notify_index & 0xffff;
-                // NV2080_NOTIFIERS_HOTPLUG (0x70) or explicit plug/unplug display masks.
-                if idx == 0x70 || pe.plug_mask != 0 || pe.unplug_mask != 0 {
-                    g.ev.queue_hotplug(pe.plug_mask, pe.unplug_mask);
+                // Only this notifier's eventData is a plug / unplug display mask pair.
+                if idx == nv_rs_core::gpu::ga10x_gsp::NV2080_NOTIFIERS_HOTPLUG {
+                    g.ev.queue_hotplug(pe.ev_data[0], pe.ev_data[1]);
                 }
                 let _ = (pe.data, pe.info16, pe.notify_list);
                 for e in events.events.iter().flatten() {
@@ -11534,11 +11600,6 @@ unsafe fn gpu_events(
                     let by_idx = on_gpu && pe.event == 0 && (e.notify_index & 0xffff) == idx;
                     if exact || by_idx {
                         if e.callback_fn != 0 {
-                            let ev_words = if pe.plug_mask != 0 || pe.unplug_mask != 0 {
-                                2
-                            } else {
-                                0
-                            };
                             let cb = crate::ga10x_events::PendingKernelCb {
                                 gpu,
                                 client: e.client,
@@ -11548,8 +11609,8 @@ unsafe fn gpu_events(
                                 status: pe.status,
                                 callback_fn: e.callback_fn,
                                 callback_arg: e.callback_arg,
-                                ev_data: [pe.plug_mask, pe.unplug_mask],
-                                ev_data_words: ev_words,
+                                ev_data: pe.ev_data,
+                                ev_data_words: pe.ev_data_words,
                             };
                             if !queue_or_defer_kcb(g, gpu, cb, &mut kcb_ring_full) {
                                 crate::ga10x_gsp::error(
@@ -12954,6 +13015,17 @@ pub(crate) fn rusd_link(
     if !g.rusd_linked {
         return;
     }
+    // A GMCAPI release serves hwmon from this buffer: its sections are part of every request from the start, and
+    // this link is the only place the kernel side asks for them, so an hwmon read never sends a poll request nor
+    // waits for GSP-RM ([`rusd_hwmon_sample`]). This is the firmware collection
+    // policy; the adapter's `hwmon_poll_ms` only sets how often the host reads the buffer, and its passive setting
+    // does not withdraw the request. Values written for an earlier link are not served until they change.
+    if g.gmc() {
+        node.classes.rusd.add_kernel_mask(gpu, rusd::hwmon_poll_mask());
+    }
+    g.rusd_fresh = nv_rs_core::gpu::hwmon_telemetry::RusdFreshness::new();
+    // the hwmon adapter drops values it read in an earlier session, however fresh they are
+    crate::ga10x::rusd_session_begin(gpu);
     // through `g`, which this path already holds: a lookup (`rusd_send`) would make a second `&mut` to it. GSP-RM
     // 580 is told the interval once, in this first request (`_gpushareddataInitPollingFrequency`)
     let mut first = true;
@@ -12962,6 +13034,80 @@ pub(crate) fn rusd_link(
         rusd_send_on(g, req, with_interval)
     });
     rusd_refresh_gpu(node, gpu);
+}
+
+/// The hwmon sample of a GPU run by a GMCAPI-release GSP-RM, read from its RUSD buffer
+/// (`hwmon_telemetry::sample_from_rusd`) through the buffer's kernel mapping, as the stock 615 kernel-side RM reads
+/// it (`pGpu->userSharedData.pMapBuffer`). The sections are requested when the buffer is linked ([`rusd_link`]); a
+/// read sends nothing and waits for nothing but the buffer, so a sysfs read or the adapter's observer, which run
+/// under the RM API node's lock, never hold it across an RPC to GSP-RM. While GSP-RM has not confirmed the link's
+/// request (refused or unanswered) the next link asks again; until then a section is served only if GSP-RM writes
+/// it. A section that has not changed within twice the poll interval plus a second, at the time it is read, is
+/// not served (`hwmon_telemetry::RusdFreshness`); the sample carries when its oldest served section was measured
+/// and that time plus the allowed age as its deadline, on `CLOCK_MONOTONIC` (the clock of `now_ns`), from which the
+/// adapter dates the values whenever it copies them. Until GSP-RM has written the sections, and on a GPU without a linked
+/// buffer, the sample stays empty. The caller holds the RM API node's lock, under which the buffer is released.
+#[inline(never)]
+pub(crate) fn rusd_hwmon_sample(
+    node: &mut Node,
+    os: &mut dyn nv_rs_core::rmapi::memory::OsMemory,
+    g: &mut Ga10xGpu,
+) -> nv_rs_core::gpu::hwmon_telemetry::HwmonSample {
+    use nv_rs_core::gpu::hwmon_telemetry as ht;
+    if !g.gmc() || !g.rusd_linked {
+        return ht::HwmonSample::default();
+    }
+    let Some(b) = node.classes.rusd.buffer(g.gpu_id) else {
+        return ht::HwmonSample::default();
+    };
+    let max_age_ns = (2 * u64::from(b.interval_ms) + 1000) * 1_000_000;
+    let Ok(base) = os.kernel_address(b.pages) else {
+        return ht::HwmonSample::default();
+    };
+    let mut access = RusdKernelView {
+        base,
+        len: rusd::shared_data_bytes(),
+    };
+    let now = crate::ga10x_gsp::now_ns();
+    ht::sample_from_rusd(&mut access, &mut g.rusd_fresh, now, max_age_ns)
+}
+
+/// A GPU's RUSD buffer through its kernel mapping, which GSP-RM writes by DMA while it is read: every load is
+/// volatile, and fenced around a copy as `RusdReadData` (`RusdFenceFunction`).
+struct RusdKernelView {
+    base: u64,
+    len: u64,
+}
+
+impl RusdKernelView {
+    /// The kernel address of `bytes` bytes at `offset`, when they lie inside the buffer.
+    fn at(&self, offset: u64, bytes: u64) -> Option<u64> {
+        let end = offset.checked_add(bytes)?;
+        (self.base != 0 && end <= self.len).then(|| self.base + offset)
+    }
+}
+
+impl rusd::SectionAccess for RusdKernelView {
+    fn timestamp(&mut self, offset: u64) -> Result<u64, nv_rs_abi::NvStatus> {
+        let Some(addr) = self.at(offset, 8).filter(|a| a % 8 == 0) else {
+            return Err(nv_rs_abi::NvStatus(ST_INVALID_ARGUMENT));
+        };
+        // SAFETY: inside the buffer (checked above) and aligned; the buffer stays allocated under the node lock
+        Ok(unsafe { core::ptr::read_volatile(addr as *const u64) })
+    }
+
+    fn copy(&mut self, offset: u64, out: &mut [u8]) -> nv_rs_abi::NvStatus {
+        let Some(addr) = self.at(offset, out.len() as u64) else {
+            return nv_rs_abi::NvStatus(ST_INVALID_ARGUMENT);
+        };
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        for (k, b) in out.iter_mut().enumerate() {
+            // SAFETY: inside the buffer (checked above); byte loads, so no `memcpy` and no alignment needs
+            *b = unsafe { core::ptr::read_volatile((addr + k as u64) as *const u8) };
+        }
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        nv_rs_abi::NvStatus(0)
+    }
 }
 
 /// The SET_DATA_POLL RPC of `rmapi::rusd` (`_gpushareddataSendDataPollRpc`) on GSP-RM's internal subdevice.
@@ -13147,8 +13293,29 @@ mod tests {
     use crate::ga10x_gsp::{ENODEV, ETIMEDOUT};
     use nv_rs_core::gpu_nice::{PreemptSyncOutcome, SchedSyncOutcome};
 
+    fn clear_mem_mappers_for_test() {
+        for i in 0..MAX_MEM_MAPPERS {
+            if mem_mappers()[i].used {
+                mm_clear_queue(i);
+                mem_mapper_clear(i);
+            }
+        }
+    }
+
+    #[test]
+    fn channel_userd_and_notifier_use_native_dma_pages() {
+        assert_eq!(channel_host_page(0x1000, 0x1000), Some((1, 0)));
+        assert_eq!(channel_host_page(0x1000, 0x10000), Some((0, 0x1000)));
+        assert_eq!(channel_host_page(0x11e00, 0x4000), Some((4, 0x1e00)));
+        assert_eq!(channel_host_page(0x11e00, 0x10000), Some((1, 0x1e00)));
+        assert_eq!(channel_host_page(0, 0), None);
+        assert_eq!(channel_host_page(0, 0x1800), None);
+    }
+
     #[test]
     fn mapper_rejects_reused_operands_and_notifies_without_another_submit() {
+        let _engine_lock = crate::rmapi_node::lock_test_engine_pool();
+        clear_mem_mappers_for_test();
         use nv_rs_core::rmapi::{
             server::{Alloc, Caller, NoObjects},
             status,
@@ -14074,8 +14241,8 @@ mod tests {
                     );
                     let mut user = [0u8; 0x170];
                     let retry_st = objs::channel_alloc(
-                        g, client, parent, handle, 0xc56f, &mut user, 0x10_0000, 0, 0, 0, 0, false,
-                        0, 0, 0, 0,
+                        g, client, parent, handle, 0xc56f, &mut user, 0x10_0000, true, 0, 0, 0, 0,
+                        false, 0, 0, 0, 0,
                     );
                     let chan_records = g.objs.test_count_chan(client, handle);
                     (rec_res, retry_st, chan_records)
@@ -14138,6 +14305,7 @@ mod tests {
 
     #[test]
     fn freed_event_and_client_drop_their_queued_gsp_posts() {
+        let _engine_lock = crate::rmapi_node::lock_test_engine_pool();
         use nv_rs_core::gpu::gsp_rpc::FREE_PAYLOAD_BYTES;
         let gpu = 0x0007_0008u32;
         let owner = 0x7778u64;
@@ -14207,6 +14375,7 @@ mod tests {
 
     #[test]
     fn gsp_posts_wake_only_events_on_the_posting_gpu() {
+        let _engine_lock = crate::rmapi_node::lock_test_engine_pool();
         use nv_rs_core::rmapi::event::{Event, OsEvent, CLASS_OS_EVENT};
         unsafe extern "C" {
             fn nv_rs_test_fast_nonstall_clear_posts();
@@ -14264,6 +14433,68 @@ mod tests {
         unsafe { nv_rs_test_fast_nonstall_clear_posts() };
         // `gpu`'s records never reach the event on `other_gpu`; the one on `gpu` gets its own and the by-index one
         assert_eq!(posted, [0, 2]);
+    }
+
+    #[test]
+    fn posted_event_data_reaches_the_kernel_callback() {
+        use core::ffi::c_void;
+        use nv_rs_core::rmapi::event::Event;
+        type Got = std::vec::Vec<Option<[u32; 2]>>;
+        extern "C" fn record(arg: *mut c_void, ev: *mut c_void, _: u32, _: u32, _: u32) {
+            let got = unsafe { &mut *arg.cast::<Got>() };
+            got.push((!ev.is_null()).then(|| unsafe { *ev.cast::<[u32; 2]>() }));
+        }
+        let (gpu, client, event) = (0x0007_000cu32, 0xc1e0_000cu32, 0x0079_000cu32);
+        let mut got = Got::new();
+        let mut node = Node::new();
+        *node.classes.events.events.ensure_slot().unwrap() = Some(Event {
+            client,
+            handle: event,
+            class: nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK_EX,
+            source: 0x2080_000c,
+            notify_index: 162,
+            record: 1,
+            callback_fn: record as *const () as usize as u64,
+            callback_arg: (&raw mut got) as usize as u64,
+            nonstall: false,
+            gpu_id: gpu,
+        });
+        let post = |index: u32, data: &[u32]| {
+            let mut p = std::vec![0u8; 0x1d];
+            wr(&mut p, 0x00, client);
+            wr(&mut p, 0x04, event);
+            wr(&mut p, 0x08, index);
+            wr(&mut p, 0x18, data.len() as u32 * 4);
+            p.extend(data.iter().flat_map(|w| w.to_le_bytes()));
+            p
+        };
+        // LPWR_DIFR_PREFETCH_REQUEST (162) carries one word, which stock nvkms reads unchecked
+        let posts = [
+            post(162, &[0x40_0000]),
+            post(162, &[0]),
+            post(162, &[]),
+            post(1, &[0x100, 0x200]),
+        ];
+        let replies: std::vec::Vec<(u32, &[u8])> = posts
+            .iter()
+            .map(|p| (fw::function::EVENT_POST_EVENT, p.as_slice()))
+            .collect();
+        crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                let mut remaining = MAX_MM_OPS_PER_DRAIN;
+                let mask = 1 << crate::ga10x_events::SLOT_GSP;
+                unsafe { gpu_events((&raw mut node).cast(), gpu, mask, &mut remaining) };
+                let g = ga10x::get(gpu).unwrap();
+                g.ev.dispatch_kernel_cbs();
+                // the cache size was not taken for a display mask
+                let pm = g.ev.take_pending_modeset();
+                assert_eq!((pm.plug_mask, pm.unplug_mask), (0x100, 0x200));
+            });
+        });
+        assert_eq!(
+            got,
+            [Some([0x40_0000, 0]), Some([0, 0]), None, Some([0x100, 0x200])]
+        );
     }
 
     #[test]
@@ -14539,6 +14770,7 @@ mod tests {
 
     #[test]
     fn post_free_retries_owned_retained_root_on_invalid_client_after_handle_reuse() {
+        let _engine_lock = crate::rmapi_node::lock_test_engine_pool();
         use nv_rs_core::rmapi::channel::NoEngine;
         use nv_rs_core::rmapi::memory::NoOs;
 
@@ -16405,6 +16637,7 @@ mod tests {
 
     #[test]
     fn fast_semsurf_overflow_cross_table_fifo_and_atomic_firing_cancel() {
+        let _engine_lock = crate::rmapi_node::lock_test_engine_pool();
         use core::sync::atomic::Ordering;
         use nv_rs_abi::{CardInfo, NvStatus, PciInfo};
         use nv_rs_core::rmapi::client::UserWrites;
@@ -18575,5 +18808,581 @@ mod tests {
         assert_eq!(&params[..], &want_params[..], "refused request left untouched");
         assert_eq!([rd(&sent, 0), rd(&sent, 4), rd(&sent, 8)], [client, subdev, cmd]);
         assert_eq!(&sent[H..H + 12], &want_params[..]);
+    }
+
+    fn tsg_sched_ok_replies(hdr: usize) -> (std::vec::Vec<u8>, std::vec::Vec<u8>) {
+        use nv_rs_core::gpu_nice::{CMD_TSG_SET_INTERLEAVE_LEVEL, CMD_TSG_SET_TIMESLICE};
+        let mut il_ok = std::vec![0u8; hdr + 4];
+        wr(&mut il_ok, 8, CMD_TSG_SET_INTERLEAVE_LEVEL);
+        wr(&mut il_ok, 16, 4);
+        let mut ts_ok = std::vec![0u8; hdr + 8];
+        wr(&mut ts_ok, 8, CMD_TSG_SET_TIMESLICE);
+        wr(&mut ts_ok, 16, 8);
+        (il_ok, ts_ok)
+    }
+
+    #[test]
+    fn sync_initial_tsg_policy_ga10x_skips_default_rpcs_and_tracks_non_default_outcomes() {
+        use nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES as H;
+        use nv_rs_core::gpu_nice::{
+            InterleaveLevel, CMD_TSG_SET_INTERLEAVE_LEVEL, CMD_TSG_SET_TIMESLICE,
+        };
+        let gpu = 0x0007_0099u32;
+
+        // 1. Default policy (Medium, 1024 us) sends ZERO scheduling RPCs and confirms cleanly.
+        let mut node = Node::new();
+        let def_client = 0xc1d0_9001u32;
+        let def_tsg = 0x10u32;
+        let def_pol = node
+            .gpu_nice
+            .register_tsg(
+                500_001,
+                500_001,
+                1000,
+                b"vk-default",
+                false,
+                0,
+                gpu,
+                def_client,
+                def_tsg,
+                0x20,
+                1,
+            )
+            .unwrap();
+        assert!(def_pol.is_hw_default_scheduling());
+        node.gpu_nice
+            .set_tsg_channel_preempt_supported(def_client, def_tsg, false);
+        let default_writes = crate::ga10x_gsp::with_test_rm_replies(&[], |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                let g = ga10x::get(gpu).expect("test gpu active");
+                sync_initial_tsg_policy_ga10x(g, &mut node, def_client, def_tsg, def_pol);
+            });
+            gsp.test_cmdq_writes()
+        });
+        assert_eq!(default_writes, 0, "default TSG must send zero scheduling RPCs");
+        assert!(node.gpu_nice.pop_next_sync().is_none());
+        // Later renice still triggers synchronization from confirmed Medium/1024 us baseline.
+        assert_eq!(
+            node.gpu_nice
+                .update_linux_nice(500_001, 500_001, 19, Some(b"vk-default")),
+            1
+        );
+        let demote = node.gpu_nice.pop_next_sync().expect("renice triggers sync");
+        assert!(demote.sched_now);
+        assert_eq!(demote.policy.interleave, InterleaveLevel::Low);
+
+        // 2. Non-default policy sends BOTH SET_INTERLEAVE_LEVEL and SET_TIMESLICE and confirms.
+        let mut node_nondef = Node::new();
+        let hi_client = 0xc1d0_9002u32;
+        let hi_tsg = 0x11u32;
+        let hi_pol = node_nondef
+            .gpu_nice
+            .register_tsg(
+                500_002,
+                500_002,
+                1000,
+                b"vk-high",
+                false,
+                -15,
+                gpu,
+                hi_client,
+                hi_tsg,
+                0x21,
+                1,
+            )
+            .unwrap();
+        assert!(!hi_pol.is_hw_default_scheduling());
+        node_nondef
+            .gpu_nice
+            .set_tsg_channel_preempt_supported(hi_client, hi_tsg, false);
+        let (il_ok, ts_ok) = tsg_sched_ok_replies(H);
+        let (hi_writes, sent0, sent1) = crate::ga10x_gsp::with_test_rm_replies(
+            &[
+                (fw::function::GSP_RM_CONTROL, &il_ok),
+                (fw::function::GSP_RM_CONTROL, &ts_ok),
+            ],
+            |gsp| {
+                ga10x::with_test_control_gpu(gpu, gsp, || {
+                    let g = ga10x::get(gpu).expect("test gpu active");
+                    sync_initial_tsg_policy_ga10x(
+                        g,
+                        &mut node_nondef,
+                        hi_client,
+                        hi_tsg,
+                        hi_pol,
+                    );
+                });
+                (
+                    gsp.test_cmdq_writes(),
+                    gsp.test_cmdq_payload(0, H + 4),
+                    gsp.test_cmdq_payload(1, H + 8),
+                )
+            },
+        );
+        assert_eq!(hi_writes, 2, "non-default TSG must send both scheduling RPCs");
+        assert_eq!(
+            [rd(&sent0, 0), rd(&sent0, 4), rd(&sent0, 8), rd(&sent0, H)],
+            [hi_client, hi_tsg, CMD_TSG_SET_INTERLEAVE_LEVEL, hi_pol.interleave as u32]
+        );
+        assert_eq!(
+            [rd(&sent1, 0), rd(&sent1, 4), rd(&sent1, 8)],
+            [hi_client, hi_tsg, CMD_TSG_SET_TIMESLICE]
+        );
+        let ts_sent = u64::from(rd(&sent1, H)) | (u64::from(rd(&sent1, H + 4)) << 32);
+        assert_eq!(ts_sent, hi_pol.timeslice_us);
+        assert!(node_nondef.gpu_nice.pop_next_sync().is_none());
+
+        // 3. Non-default policy with rejected SET_INTERLEAVE_LEVEL preserves UnchangedFailed
+        //    (pending sync stays set, conservative baseline stays at Medium/1024 us so returning
+        //    to nice 0 does NOT require preemption).
+        let mut node_fail = Node::new();
+        let fail_client = 0xc1d0_9003u32;
+        let fail_tsg = 0x12u32;
+        let fail_pol = node_fail
+            .gpu_nice
+            .register_tsg(
+                500_003,
+                500_003,
+                1000,
+                b"vk-fail",
+                false,
+                -15,
+                gpu,
+                fail_client,
+                fail_tsg,
+                0x22,
+                1,
+            )
+            .unwrap();
+        node_fail
+            .gpu_nice
+            .set_tsg_channel_preempt_supported(fail_client, fail_tsg, false);
+        let mut il_err = std::vec![0u8; H + 4];
+        wr(&mut il_err, 8, CMD_TSG_SET_INTERLEAVE_LEVEL);
+        wr(&mut il_err, 12, ST_NOT_SUPPORTED);
+        let fail_writes = crate::ga10x_gsp::with_test_rm_replies(
+            &[(fw::function::GSP_RM_CONTROL, &il_err)],
+            |gsp| {
+                ga10x::with_test_control_gpu(gpu, gsp, || {
+                    let g = ga10x::get(gpu).expect("test gpu active");
+                    sync_initial_tsg_policy_ga10x(
+                        g,
+                        &mut node_fail,
+                        fail_client,
+                        fail_tsg,
+                        fail_pol,
+                    );
+                });
+                gsp.test_cmdq_writes()
+            },
+        );
+        assert_eq!(fail_writes, 1);
+        let retry = node_fail
+            .gpu_nice
+            .pop_next_sync()
+            .expect("rejected interleave must keep TSG pending sync");
+        assert!(retry.sched_now);
+        assert!(!retry.preempt_now);
+        assert_eq!(retry.policy, fail_pol);
+        assert_eq!(
+            retry.prev_policy,
+            nv_rs_core::gpu_nice::TsgSchedulePolicy::default_normal(),
+            "UnchangedFailed must leave baseline_policy at hardware default (Medium/1024 us)"
+        );
+        // After rolling back the popped retry as UnchangedFailed, returning nice -15 -> 0
+        // must NOT trigger demotion preemption.
+        node_fail.gpu_nice.finish_tsg_sync_outcome(
+            &retry,
+            nv_rs_core::gpu_nice::SchedSyncOutcome::UnchangedFailed,
+            false,
+            true,
+        );
+        assert_eq!(
+            node_fail
+                .gpu_nice
+                .update_linux_nice(500_003, 500_003, 0, Some(b"vk-fail")),
+            1
+        );
+        let fail_back_to_default = node_fail
+            .gpu_nice
+            .pop_next_sync()
+            .expect("returning to default still syncs after UnchangedFailed");
+        assert!(fail_back_to_default.sched_now);
+        assert!(
+            !fail_back_to_default.preempt_now,
+            "UnchangedFailed must not raise conservative baseline to High"
+        );
+
+        // 4. Non-default high-priority policy with OK SET_INTERLEAVE_LEVEL + failed SET_TIMESLICE
+        //    preserves PartialUnknown: pending sync remains set AND conservative baseline_policy
+        //    is raised to High/4000 us (`prev_policy == part_pol`) so renicing back to nice 0
+        //    emits `preempt_now == true` (distinguishing PartialUnknown from UnchangedFailed).
+        let mut node_part = Node::new();
+        let part_client = 0xc1d0_9004u32;
+        let part_tsg = 0x13u32;
+        let part_pol = node_part
+            .gpu_nice
+            .register_tsg(
+                500_004,
+                500_004,
+                1000,
+                b"vk-part",
+                false,
+                -15,
+                gpu,
+                part_client,
+                part_tsg,
+                0x23,
+                1,
+            )
+            .unwrap();
+        assert_eq!(part_pol.interleave, InterleaveLevel::High);
+        node_part
+            .gpu_nice
+            .set_tsg_channel_preempt_supported(part_client, part_tsg, false);
+        let mut ts_err = std::vec![0u8; H + 8];
+        wr(&mut ts_err, 8, CMD_TSG_SET_TIMESLICE);
+        wr(&mut ts_err, 12, ST_NOT_SUPPORTED);
+        let part_writes = crate::ga10x_gsp::with_test_rm_replies(
+            &[
+                (fw::function::GSP_RM_CONTROL, &il_ok),
+                (fw::function::GSP_RM_CONTROL, &ts_err),
+            ],
+            |gsp| {
+                ga10x::with_test_control_gpu(gpu, gsp, || {
+                    let g = ga10x::get(gpu).expect("test gpu active");
+                    sync_initial_tsg_policy_ga10x(
+                        g,
+                        &mut node_part,
+                        part_client,
+                        part_tsg,
+                        part_pol,
+                    );
+                });
+                gsp.test_cmdq_writes()
+            },
+        );
+        assert_eq!(part_writes, 2);
+        let retry_part = node_part
+            .gpu_nice
+            .pop_next_sync()
+            .expect("partial failure must retain pending sync");
+        assert!(retry_part.sched_now);
+        assert_eq!(retry_part.policy, part_pol);
+        assert_eq!(
+            retry_part.prev_policy.interleave, part_pol.interleave,
+            "PartialUnknown must conservatively raise baseline interleave to attempted High"
+        );
+        assert_eq!(
+            retry_part.prev_policy.timeslice_us, part_pol.timeslice_us,
+            "PartialUnknown must conservatively raise baseline timeslice to attempted value"
+        );
+        node_part.gpu_nice.finish_tsg_sync_outcome(
+            &retry_part,
+            nv_rs_core::gpu_nice::SchedSyncOutcome::PartialUnknown,
+            false,
+            true,
+        );
+        // Renicing back to nice 0 (Medium/1024 us) MUST trigger demotion preemption because
+        // PartialUnknown conservatively raised baseline_policy to the attempted High policy.
+        assert_eq!(
+            node_part
+                .gpu_nice
+                .update_linux_nice(500_004, 500_004, 0, Some(b"vk-part")),
+            1
+        );
+        let part_demote = node_part
+            .gpu_nice
+            .pop_next_sync()
+            .expect("renicing back to default after PartialUnknown must emit sync");
+        assert!(part_demote.sched_now);
+        assert_eq!(part_demote.policy.interleave, InterleaveLevel::Medium);
+        assert!(
+            part_demote.preempt_now,
+            "PartialUnknown must conservatively raise baseline_policy so demotion to Medium preempts"
+        );
+    }
+
+    #[test]
+    fn post_alloc_tsg_skips_default_scheduling_rpcs_and_emits_both_for_non_default() {
+        use core::ffi::c_void;
+        use nv_rs_core::gpu::gsp_rpc::{RM_ALLOC_HEADER_BYTES as AH, RM_CONTROL_HEADER_BYTES as CH};
+        use nv_rs_core::gpu_nice::{
+            InterleaveLevel, CMD_TSG_SET_INTERLEAVE_LEVEL, CMD_TSG_SET_TIMESLICE,
+        };
+        unsafe extern "C" {
+            fn fixture_pci_create() -> *mut c_void;
+            fn fixture_pci_close(pci: *mut c_void) -> i32;
+            fn nv_rs_test_set_current_task(
+                active: bool,
+                tgid: u32,
+                start_time: u64,
+                uid: u32,
+                nice: i32,
+                has_desktop_cap: bool,
+            );
+        }
+        struct CurrentTaskGuard;
+        impl CurrentTaskGuard {
+            fn enter(tgid: u32, nice: i32) -> Self {
+                // SAFETY: sets thread-local host test stub state for the current test thread only.
+                unsafe { nv_rs_test_set_current_task(true, tgid, u64::from(tgid), 1000, nice, false) };
+                Self
+            }
+        }
+        impl Drop for CurrentTaskGuard {
+            fn drop(&mut self) {
+                // SAFETY: clears thread-local host test stub state on exit/unwind.
+                unsafe { nv_rs_test_set_current_task(false, 0, 0, 0, 0, false) };
+            }
+        }
+
+        let gpu = 0x0007_009au32;
+        let mut ce_size_ok = std::vec![0u8; CH + 4];
+        wr(&mut ce_size_ok, 8, 0x2080_2a08);
+        wr(&mut ce_size_ok, 16, 4);
+        wr(&mut ce_size_ok, CH, 0x1000);
+        let alloc_ok = [0u8; AH];
+        let mut promote_ok = std::vec![0u8; CH + 0x58];
+        wr(&mut promote_ok, 8, 0xa06c_010a);
+        wr(&mut promote_ok, 16, 0x58);
+
+        let run_tsg_post_alloc = |client: u32,
+                                  device: u32,
+                                  tsg: u32,
+                                  tgid: u32,
+                                  nice: i32,
+                                  replies: &[(u32, &[u8])]| {
+            let _task = CurrentTaskGuard::enter(tgid, nice);
+            assert!(add(Mirror {
+                gpu,
+                owner: 1,
+                client,
+                parent: client,
+                object: device,
+                class: 0x80,
+                ..EMPTY
+            }));
+            let mut node = Node::new();
+            let mut params = [0u8; 32];
+            wr(&mut params, 12, 1); // engineType = GR0
+            let (st, writes, ctrl3, ctrl4) = crate::ga10x_gsp::with_test_rm_replies(replies, |gsp| {
+                let st = ga10x::with_test_control_gpu(gpu, gsp, || {
+                    let pci = {
+                        let g = ga10x::get(gpu).expect("test gpu active");
+                        // SAFETY: host test fixture creates a mock PCI handle closed below after `g.sys.close()`.
+                        let pci = unsafe { fixture_pci_create() };
+                        assert!(!pci.is_null());
+                        g.sys.open(pci, 0x2000).expect("open test syspool");
+                        pci
+                    };
+                    let st = post_alloc(&mut node, client, device, tsg, 0xa06c, &mut params, 1);
+                    {
+                        let g = ga10x::get(gpu).expect("test gpu active");
+                        objs::obj_free(g, client, tsg);
+                        assert!(g.sys.close());
+                    }
+                    // SAFETY: `g.sys` has been closed and released all DMA buffers referencing `pci`.
+                    assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+                    st
+                });
+                let writes = gsp.test_cmdq_writes();
+                let ctrl3 = if writes > 3 {
+                    Some(gsp.test_cmdq_payload(3, CH + 4))
+                } else {
+                    None
+                };
+                let ctrl4 = if writes > 4 {
+                    Some(gsp.test_cmdq_payload(4, CH + 8))
+                } else {
+                    None
+                };
+                (st, writes, ctrl3, ctrl4)
+            });
+            drop_client(gpu, client);
+            (node, st, writes, ctrl3, ctrl4)
+        };
+
+        // 1. Default-policy (`nice = 0`) allocation through `post_alloc` emits ONLY
+        //    `ce_mthd_buf_size(0x2080_2a08)`, `GSP_RM_ALLOC(0xa06c)`, and
+        //    `PROMOTE_FAULT_METHOD_BUFFERS(0xa06c_010a)` — zero scheduling controls —
+        //    and confirms cleanly while still tracking later renices.
+        let (mut node_def, st_def, writes_def, ctrl3_def, ctrl4_def) = run_tsg_post_alloc(
+            0xc1d0_9101,
+            0x8001,
+            0xa001,
+            510_001,
+            0,
+            &[
+                (fw::function::GSP_RM_CONTROL, &ce_size_ok),
+                (fw::function::GSP_RM_ALLOC, &alloc_ok),
+                (fw::function::GSP_RM_CONTROL, &promote_ok),
+            ],
+        );
+        assert_eq!(st_def, Some(0));
+        assert_eq!(
+            writes_def, 3,
+            "default post_alloc must emit only ce_mthd_buf_size + GSP_RM_ALLOC + promote_fault_method_buffers"
+        );
+        assert!(ctrl3_def.is_none() && ctrl4_def.is_none());
+        assert!(node_def.gpu_nice.pop_next_sync().is_none());
+        assert_eq!(
+            node_def
+                .gpu_nice
+                .update_linux_nice(510_001, 510_001, 19, None),
+            1
+        );
+        let demote = node_def
+            .gpu_nice
+            .pop_next_sync()
+            .expect("renice after default post_alloc must emit sync");
+        assert!(demote.sched_now);
+        assert_eq!(demote.policy.interleave, InterleaveLevel::Low);
+
+        // 2. Non-default (`nice = -15`) allocation through `post_alloc` emits BOTH
+        //    `CMD_TSG_SET_INTERLEAVE_LEVEL` and `CMD_TSG_SET_TIMESLICE` after promotion.
+        let (il_ok, ts_ok) = tsg_sched_ok_replies(CH);
+        let (mut node_hi, st_hi, writes_hi, ctrl3_hi, ctrl4_hi) = run_tsg_post_alloc(
+            0xc1d0_9102,
+            0x8002,
+            0xa002,
+            510_002,
+            -15,
+            &[
+                (fw::function::GSP_RM_CONTROL, &ce_size_ok),
+                (fw::function::GSP_RM_ALLOC, &alloc_ok),
+                (fw::function::GSP_RM_CONTROL, &promote_ok),
+                (fw::function::GSP_RM_CONTROL, &il_ok),
+                (fw::function::GSP_RM_CONTROL, &ts_ok),
+            ],
+        );
+        assert_eq!(st_hi, Some(0));
+        assert_eq!(
+            writes_hi, 5,
+            "non-default post_alloc must emit size query + alloc + promote + SET_INTERLEAVE_LEVEL + SET_TIMESLICE"
+        );
+        let c3 = ctrl3_hi.expect("SET_INTERLEAVE_LEVEL control payload");
+        let c4 = ctrl4_hi.expect("SET_TIMESLICE control payload");
+        assert_eq!(rd(&c3, 8), CMD_TSG_SET_INTERLEAVE_LEVEL);
+        assert_eq!(rd(&c3, CH), InterleaveLevel::High as u32);
+        assert_eq!(rd(&c4, 8), CMD_TSG_SET_TIMESLICE);
+        assert_ne!(
+            fw::rd64(&c4, CH).expect("timeslice payload"),
+            nv_rs_core::gpu_nice::TsgSchedulePolicy::HW_DEFAULT_TIMESLICE_US
+        );
+        assert!(node_hi.gpu_nice.pop_next_sync().is_none());
+    }
+
+    #[test]
+    fn mem_mapper_table_scales_past_128_per_uid_with_bounded_bss() {
+        let _engine_lock = crate::rmapi_node::lock_test_engine_pool();
+        struct MemMapperCleanup;
+        impl Drop for MemMapperCleanup {
+            fn drop(&mut self) {
+                clear_mem_mappers_for_test();
+            }
+        }
+        clear_mem_mappers_for_test();
+        let _cleanup = MemMapperCleanup;
+        assert!(
+            core::mem::size_of::<MemMapper>() <= 128,
+            "MemMapper grew unexpectedly ({} bytes); keep .bss bounded",
+            core::mem::size_of::<MemMapper>()
+        );
+        let uid_quota = nv_rs_core::rmapi::memory::mem_mapper_owner_cap(MAX_MEM_MAPPERS);
+        let shared_slot_cap = nv_rs_core::rmapi::memory::mem_mapper_non_kernel_cap(MAX_MEM_MAPPERS);
+        let q_uid_quota = nv_rs_core::rmapi::memory::mem_mapper_owner_cap(MAX_MM_PENDING);
+        let q_shared_cap = nv_rs_core::rmapi::memory::mem_mapper_non_kernel_cap(MAX_MM_PENDING);
+        assert_eq!(MAX_MEM_MAPPERS, 2048);
+        assert_eq!(uid_quota, 512);
+        assert_eq!(shared_slot_cap, 1984);
+        assert_eq!(q_uid_quota, 1024);
+        assert_eq!(q_shared_cap, 4032);
+
+        // 1. Single non-kernel UID scales past 128 mappers (up to 512, 16x old 32 cap).
+        for n in 0..uid_quota {
+            let idx = reserve_mem_mapper_slot(1000, 0x1000 + n as u64)
+                .expect("single UID must admit up to 512 mappers");
+            mem_mapper_set(
+                idx,
+                MemMapper {
+                    used: true,
+                    uid: 1000,
+                    owner: 0x1000 + n as u64,
+                    client: 0xc1d0_0000 + n as u32,
+                    queue: MemMapperQueue::with_max_size(MAX_MM_PENDING as u32),
+                    ..EMPTY_MEM_MAPPER
+                },
+            );
+        }
+        assert_eq!(mem_mappers_hi(), uid_quota);
+        assert_eq!(reserve_mem_mapper_slot(1000, 0x9999), None);
+
+        // 2. Collective non-kernel admission stops at 1984 across multiple UIDs, keeping 64 slots
+        //    strictly reserved for KERNEL_MODESET_OWNER.
+        let mut total_non_kernel = uid_quota;
+        for uid in 1001u32..=1004 {
+            while total_non_kernel < shared_slot_cap {
+                let Some(idx) = reserve_mem_mapper_slot(uid, 0x2000 + total_non_kernel as u64)
+                else {
+                    break;
+                };
+                mem_mapper_set(
+                    idx,
+                    MemMapper {
+                        used: true,
+                        uid,
+                        owner: 0x2000 + total_non_kernel as u64,
+                        client: 0xc1d1_0000 + total_non_kernel as u32,
+                        queue: MemMapperQueue::with_max_size(MAX_MM_PENDING as u32),
+                        ..EMPTY_MEM_MAPPER
+                    },
+                );
+                total_non_kernel += 1;
+            }
+        }
+        assert_eq!(total_non_kernel, shared_slot_cap);
+        assert_eq!(
+            reserve_mem_mapper_slot(2000, 0x9999),
+            None,
+            "5th non-kernel UID must not consume kernel-reserved mapper slots"
+        );
+        let kern_idx = reserve_mem_mapper_slot(1000, KERNEL_MODESET_OWNER)
+            .expect("kernel modeset owner retains its 64 reserved slots");
+        assert_eq!(kern_idx, shared_slot_cap);
+        mem_mapper_set(
+            kern_idx,
+            MemMapper {
+                used: true,
+                uid: 0,
+                owner: KERNEL_MODESET_OWNER,
+                client: 0xc1df_0001,
+                queue: MemMapperQueue::with_max_size(MAX_MM_PENDING as u32),
+                ..EMPTY_MEM_MAPPER
+            },
+        );
+
+        // 3. Pending queue admission independently preserves 64 kernel-reserved nodes even when
+        //    multiple non-kernel UIDs fill the collective non-kernel queue cap (4032/4096).
+        let uid_slots = [0usize, uid_quota, uid_quota * 2, uid_quota * 3];
+        let mut pushed_non_kernel = 0usize;
+        for &slot in &uid_slots {
+            while pushed_non_kernel < q_shared_cap && mm_push(slot, MemMapperNode::EMPTY) {
+                pushed_non_kernel += 1;
+            }
+        }
+        assert_eq!(pushed_non_kernel, q_shared_cap);
+        assert!(
+            !mm_push(uid_slots[3], MemMapperNode::EMPTY),
+            "non-kernel UID must not consume kernel-reserved queue nodes"
+        );
+        assert!(
+            mm_push(kern_idx, MemMapperNode::EMPTY),
+            "kernel-owned mapper retains its 64 reserved queue nodes"
+        );
+
+        drop(_cleanup);
+        assert_eq!(mem_mappers_hi(), 0);
+        assert_eq!(*mm_pending_count(), 0);
     }
 }

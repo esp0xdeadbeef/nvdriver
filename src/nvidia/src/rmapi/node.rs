@@ -1091,6 +1091,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         0
     }
 
+    /// Whether the adapter copies the nested buffer back out: only after an OK status,
+    /// as `serverControlApiCopyOut` skips the embedded copy-out of a failed control.
+    pub fn nested_copy_out(top: &[u8]) -> bool {
+        status_offset(escape::RM_CONTROL, top.len()).is_some_and(|offset| word(top, offset) == 0)
+    }
+
     /// The nested buffers of a control request, when the command has some: 0x80170d
     /// `NV0080_CTRL_CMD_FIFO_GET_CHANNELLIST` carries `numChannels` handles at
     /// `pChannelHandleList` and receives as many channel ids at `pChannelList`
@@ -1250,6 +1256,21 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 output: ptr,
                 len: len as usize,
             });
+        }
+        // NVA0BC_CTRL_CMD_NVENC_SW_SESSION_UPDATE_INFO: the timestamp entries are copied whole, except
+        // for serialized requests, which stock's `embeddedParamCopyIn` skips.
+        if cmd == crate::rmapi::ctrl_ext10::CMD_CLS_A0BC_0101
+            && params.len() == 32
+            && word(top, 12) & crate::rmapi::server::CONTROL_FLAG_SERIALIZED == 0
+        {
+            let ptr = quad(params, 24);
+            return crate::rmapi::ctrl_ext10::nvenc_update_info_entries(params)
+                .filter(|&count| count != 0)
+                .map(|count| Nested {
+                    input: ptr,
+                    output: ptr,
+                    len: 16 * count as usize,
+                });
         }
         None
     }
@@ -5151,7 +5172,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             // Commands of the client object read the GPU table and no object state; the id info's IN_USE bit
             // (`gpuIsInUse`, the same in 580 and 615) of the GPU asked for (`gpuId`, +0 in both) comes from the
             // node: a device of a client that is not the kernel's (`_gpuGetUserClientCount` skips
-            // `CLIENT_TYPE_KERNEL`) or a file with the GPU attached (`externalKernelClientCount`).
+            // `CLIENT_TYPE_KERNEL`), a file with the GPU attached, or an external kernel client
+            // (`externalKernelClientCount`: `nvidia-modeset` opens without `reset_aware`).
             if matches!(request.cmd, client::CMD_ID_INFO | client::CMD_ID_INFO_V2)
                 && params.len() >= 4
             {
@@ -5164,7 +5186,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     .attached_owners
                     .iter()
                     .flatten()
-                    .any(|a| a.has(gpu_id));
+                    .any(|a| a.has(gpu_id))
+                    || self.gpus.external_kernel_clients(gpu_id) > 0;
                 self.gpus.set_in_use(gpu_id, in_use);
             }
             self.server.control_with_version(
