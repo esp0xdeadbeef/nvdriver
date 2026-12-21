@@ -737,6 +737,47 @@ fn every_deferred_nested_free_runs_in_list_order() {
     }
 }
 
+/// The same free once nothing can be allocated any more: each deferred free is recorded in
+/// room held since the resources were inserted, and builds its list in the pending-free
+/// list's own room, so every group still goes, in the same order.
+#[test]
+fn deferred_nested_frees_need_no_allocation() {
+    type LimitedServer = Server<4, 64, LimitedAlloc>;
+    VEC_LIMIT.with(|limit| limit.set(usize::MAX));
+    let mut server = std::boxed::Box::new(LimitedServer::new());
+    let mut objects = AnyClass {
+        destroyed: Vec::new(),
+    };
+    let root = client(&mut server, &mut objects);
+    let mut tree = std::vec![(root, 0x100, 0x80), (0x100, 0x121, 0x3e)];
+    for n in 0..3 {
+        tree.push((0x100, 0x150 + n, 0xa06c));
+        tree.push((0x150 + n, 0x160 + n, 0x9067));
+        tree.push((0x100, 0x140 + n, 0xc36f));
+    }
+    for (parent, handle, class) in tree {
+        assert_eq!(
+            child(&mut server, &mut objects, root, parent, handle, class),
+            status::OK,
+            "{handle:#x}"
+        );
+    }
+    let mut groups = Groups {
+        destroyed: Vec::new(),
+    };
+    VEC_LIMIT.with(|limit| limit.set(0));
+    let freed = server.free(&CALLER, root, 0x121, &mut groups);
+    VEC_LIMIT.with(|limit| limit.set(usize::MAX));
+    assert_eq!(freed.status, status::OK);
+    assert_eq!(
+        groups.destroyed,
+        [0x140, 0x141, 0x142, 0x121, 0x160, 0x150, 0x161, 0x151, 0x162, 0x152]
+    );
+    for handle in [0x121, 0x150, 0x151, 0x152, 0x160, 0x161, 0x162] {
+        assert!(server.object(root, handle).is_none(), "{handle:#x}");
+    }
+}
+
 #[test]
 fn object_table_without_classes_has_only_the_client() {
     let mut server = std::boxed::Box::new(Server::<2, 4>::new());
